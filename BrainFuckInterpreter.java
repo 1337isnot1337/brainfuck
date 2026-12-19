@@ -1,4 +1,4 @@
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Scanner;
 import java.io.File;
 import java.io.IOException;
@@ -30,7 +30,11 @@ class Main {
                     System.out.println("\n<-- END OF SHELL OUTPUT -->");
                 } else {
                     String code = BrainfuckReader.getCode(userInput);
-                    Interpreter.parse(code);
+                    try {
+                        Interpreter.parse(code);
+                    } catch (IllegalArgumentException e) {
+                        System.err.println(e.getMessage());
+                    }
                     System.out.println("");
 
                 }
@@ -41,83 +45,121 @@ class Main {
 
 class Interpreter {
     public static void parse(String code) throws IOException {
-        ArrayList<Integer> FullBuffer = new ArrayList<>(1000);
-        for (int i = 0; i < 1000; i++) {
-            FullBuffer.add(0);
-        }
-        int Pointer = 0;
+        // Fold runs and pair brackets once, before any I/O. An unmatched '['
+        // stores the previous opening index until we find its closing ']'.
+        char[] ops = new char[Math.min(code.length(), 1024)];
+        int[] args = new int[ops.length];
+        int size = 0, open = -1;
         for (int i = 0; i < code.length(); i++) {
-            char CurChar = code.charAt(i);
+            char op = code.charAt(i);
+            // Size the instruction arrays by compiled operations, so large
+            // comments and runs do not allocate a slot per source character.
+            if (size == ops.length) {
+                int next = size + Math.min(size, code.length() - size);
+                ops = Arrays.copyOf(ops, next);
+                args = Arrays.copyOf(args, next);
+            }
+            switch (op) {
+                case '+': case '-': case '>': case '<':
+                    if (size > 0 && ops[size - 1] == '=' && (op == '+' || op == '-')) {
+                        args[size - 1] += op == '+' ? 1 : -1;
+                        continue;
+                    }
+                    if (size > 0 && ops[size - 1] == op) {
+                        args[size - 1]++;
+                        continue;
+                    }
+                    args[size] = 1;
+                    break;
+                case '[':
+                    args[size] = open;
+                    open = size;
+                    break;
+                case ']':
+                    if (open < 0) {
+                        throw new IllegalArgumentException("Unmatched ] at offset " + i);
+                    }
+                    int start = open;
+                    open = args[start];
+                    if (size == start + 2 && args[start + 1] == 1
+                            && (ops[start + 1] == '-' || ops[start + 1] == '+')) {
+                        // [-] and [+] both clear a wrapping byte.
+                        ops[start] = '=';
+                        args[start] = 0;
+                        size = start + 1;
+                        continue;
+                    }
+                    if (canScale(ops, args, start + 1, size)) {
+                        ops[start] = 'T';
+                        op = 'E';
+                    }
+                    args[start] = size;
+                    args[size] = start;
+                    break;
+                case ',': case '.':
+                    break;
+                default:
+                    continue;
+            }
+            ops[size++] = op;
+        }
+        if (open >= 0) {
+            throw new IllegalArgumentException("Unmatched [");
+        }
 
-            switch (CurChar) {
-                case '>': {
-                    Pointer++;
-                }
+        byte[] tape = new byte[1000];
+        int pointer = 0, scale = 1;
+        for (int pc = 0; pc < size; pc++) {
+            switch (ops[pc]) {
+                case '>': pointer += args[pc]; break;
+                case '<': pointer -= args[pc]; break;
+                case '+': tape[pointer] += scale * args[pc]; break;
+                case '-': tape[pointer] -= scale * args[pc]; break;
+                case '=': tape[pointer] = (byte) args[pc]; break;
+                case 'T':
+                    if (tape[pointer] == 0) pc = args[pc];
+                    else scale = tape[pointer] & 0xff;
                     break;
-                case '<': {
-                    Pointer--;
-                }
-                    break;
-                case '+': {
-                    int CurVal = FullBuffer.get(Pointer);
-                    CurVal = (CurVal + 1) % 256;
-                    FullBuffer.set(Pointer, CurVal);
-                }
-                    break;
-                case '-': {
-                    int CurVal = FullBuffer.get(Pointer);
-                    CurVal = (CurVal - 1 + 256) % 256;
-                    FullBuffer.set(Pointer, CurVal);
-                }
-                    break;
-                case '.': {
-                    int CurVal = FullBuffer.get(Pointer);
-                    char asciiChar = (char) (CurVal & 0xFF);
-                    String asciiString = Character.toString(asciiChar);
-                    System.out.print(asciiString);
-                }
-                    break;
-                case '[': {
-                    int CurVal = FullBuffer.get(Pointer);
-                    if (CurVal == 0) {
-                        int openBrackets = 1;
-                        while (openBrackets > 0) {
-                            i++;
-                            if (code.charAt(i) == '[')
-                                openBrackets++;
-                            else if (code.charAt(i) == ']')
-                                openBrackets--;
-                        }
-                    }
-                }
-                    break;
-                case ']': {
-                    int CurVal = FullBuffer.get(Pointer);
-                    if (CurVal != 0) {
-                        int closeBrackets = 1;
-                        while (closeBrackets > 0) {
-                            i--;
-                            if (code.charAt(i) == ']')
-                                closeBrackets++;
-                            else if (code.charAt(i) == '[')
-                                closeBrackets--;
-                        }
-                    }
-                }
-                    break;
-                case ',': {
+                case 'E': scale = 1; break;
+                case '.': System.out.print((char) (tape[pointer] & 0xff)); break;
+                case ',':
                     System.out.print("\n(input:) ");
-                    int input = System.in.read();
-                    FullBuffer.set(Pointer, input);
-
-                }
+                    tape[pointer] = (byte) System.in.read();
+                    break;
+                case '[':
+                    if (tape[pointer] == 0) pc = args[pc];
+                    break;
+                case ']':
+                    if (tape[pointer] != 0) pc = args[pc];
                     break;
             }
-
         }
-
     }
 
+    // A loop like [->>>+<<<] returns to its starting cell and consumes
+    // one unit per trip. Apply its increments in one pass. Repeated
+    // assignments also need just one pass, but mixing the two could
+    // overwrite a sum, so leave those loops alone.
+    private static boolean canScale(char[] ops, int[] args, int start, int end) {
+        int offset = 0, change = 0;
+        boolean adds = false, assigns = false;
+        for (int i = start; i < end; i++) {
+            switch (ops[i]) {
+                case '>': offset += args[i]; break;
+                case '<': offset -= args[i]; break;
+                case '+': case '-':
+                    if (offset == 0) change += ops[i] == '+' ? args[i] : -args[i];
+                    else adds = true;
+                    break;
+                case '=':
+                    if (offset == 0) return false;
+                    assigns = true;
+                    break;
+                default: return false;
+            }
+        }
+        return offset == 0 && change == -1 && !(adds && assigns);
+    }
 }
 
 class BrainfuckReader {
